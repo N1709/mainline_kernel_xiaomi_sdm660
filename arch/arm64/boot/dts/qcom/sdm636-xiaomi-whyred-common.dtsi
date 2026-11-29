@@ -17,6 +17,10 @@
 / {
 	chassis-type = "handset";
 
+	/* Qualcomm ABL selects the appended DTB by these ids. */
+	qcom,msm-id = <0x159 0x0>;
+	qcom,board-id = <0x30008 0>;
+
 	aliases {
 		serial0 = &blsp1_uart2; /* Debug UART */
 		serial1 = &blsp2_uart1; /* Bluetooth UART */
