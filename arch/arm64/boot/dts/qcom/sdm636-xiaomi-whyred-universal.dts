@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "sdm636-xiaomi-whyred-common.dtsi"
+
+/ {
+	model = "Xiaomi Redmi Note 5 Pro";
+	compatible = "xiaomi,whyred", "qcom,sdm636";
+};
+
+/*
+ * One image for both panel variants.  The bootloader passes the fitted
+ * panel as mdss_mdp.panel=... on the command line, so the panel driver
+ * picks the Tianma or Shenchao timings at probe time.
+ */
+&panel {
+	compatible = "syna,td4310";
+};

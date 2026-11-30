@@ -5,7 +5,9 @@
 
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/init.h>
 #include <linux/mod_devicetable.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
@@ -185,6 +187,8 @@ static const struct drm_panel_funcs synaptics_td4310_panel_funcs = {
 	.get_modes = synaptics_td4310_get_modes,
 };
 
+static const struct synaptics_td4310_variant *synaptics_td4310_cmdline_variant(void);
+
 static int synaptics_td4310_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -200,6 +204,16 @@ static int synaptics_td4310_probe(struct mipi_dsi_device *dsi)
 	ctx->desc = device_get_match_data(dev);
 	if (!ctx->desc)
 		return -ENODEV;
+
+	/*
+	 * The bootloader knows which panel is fitted and passes
+	 * mdss_mdp.panel=... on the command line, like the vendor kernel.
+	 * The universal DTB uses the generic "syna,td4310" compatible, so
+	 * pick the real variant here.  Tianma is the common one and the safe
+	 * default when the command line carries no panel name.
+	 */
+	if (of_device_is_compatible(dev->of_node, "syna,td4310"))
+		ctx->desc = synaptics_td4310_cmdline_variant();
 
 	ret = devm_regulator_bulk_get_const(dev, ARRAY_SIZE(synaptics_td4310_supplies),
 		synaptics_td4310_supplies,
@@ -308,6 +322,14 @@ static const struct synaptics_td4310_variant shenchao_pt060jc_desc = {
 	.reset = tianma_td4310_reset,
 	.init = tianma_td4310_init,
 };
+
+static const struct synaptics_td4310_variant *synaptics_td4310_cmdline_variant(void)
+{
+	if (strstr(saved_command_line, "shenchao"))
+		return &shenchao_pt060jc_desc;
+
+	return &tianma_tl060fvms47_desc;
+}
 
 static const struct of_device_id synaptics_td4310_of_match[] = {
 	{ .compatible = "syna,td4310", .data = &syna_td4310_desc },
