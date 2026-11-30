@@ -16,15 +16,18 @@
  *   init: Init encountered errors starting first stage, aborting
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RAW_MAGIC "WYRCAP01"
@@ -32,6 +35,10 @@
 
 #define CAP_SYS "/capture-sys"
 #define CAP_DEV "/capture-dev"
+#define CAP_PROC "/capture-proc"
+
+static int kwfd = -1;
+static int procfd = -1;
 
 static int find_partition(const char *want, char *out, size_t n)
 {
@@ -90,13 +97,115 @@ static int wait_partition(const char *want, char *out, size_t n, int ms)
 	return -1;
 }
 
+static void kmsg(const char *fmt, ...)
+{
+	char b[1024];
+	va_list ap;
+	int n;
+
+	if (kwfd < 0)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	if (n > 0)
+		write(kwfd, b, n < (int)sizeof(b) ? n : (int)sizeof(b) - 1);
+}
+
+static int read_at(int dfd, const char *path, char *b, size_t n)
+{
+	int fd = openat(dfd, path, O_RDONLY);
+	ssize_t r;
+
+	if (fd < 0)
+		return -1;
+	r = read(fd, b, n - 1);
+	close(fd);
+	if (r < 0)
+		return -1;
+	b[r] = 0;
+	return (int)r;
+}
+
+static void chomp(char *s)
+{
+	size_t n = strlen(s);
+
+	while (n && (s[n - 1] == '\n' || s[n - 1] == ' '))
+		s[--n] = 0;
+}
+
+static void dump_proc(const char *pid, int t)
+{
+	char comm[64] = "?", stat[512] = "", wchan[128] = "?";
+	char path[320], state = '?';
+	int ppid = -1;
+	char *p;
+
+	snprintf(path, sizeof(path), "%s/comm", pid);
+	if (read_at(procfd, path, comm, sizeof(comm)) < 0)
+		return;
+	chomp(comm);
+	snprintf(path, sizeof(path), "%s/stat", pid);
+	if (read_at(procfd, path, stat, sizeof(stat)) > 0) {
+		p = strrchr(stat, ')');
+		if (p)
+			sscanf(p + 1, " %c %d", &state, &ppid);
+	}
+	snprintf(path, sizeof(path), "%s/wchan", pid);
+	if (read_at(procfd, path, wchan, sizeof(wchan)) < 0)
+		strcpy(wchan, "?");
+	chomp(wchan);
+	kmsg("<6>WATCH t=%d pid=%s comm=%s state=%c ppid=%d wchan=%s\n",
+	     t, pid, comm, state, ppid, wchan);
+}
+
+static void watch(int t)
+{
+	DIR *d;
+	struct dirent *de;
+	char path[320], buf[512], *p;
+	char state;
+	int fd, ppid;
+
+	if (procfd < 0)
+		return;
+	dump_proc("1", t);
+	fd = dup(procfd);
+	if (fd < 0)
+		return;
+	d = fdopendir(fd);
+	if (!d) {
+		close(fd);
+		return;
+	}
+	while ((de = readdir(d))) {
+		if (!isdigit((unsigned char)de->d_name[0]))
+			continue;
+		if (!strcmp(de->d_name, "1"))
+			continue;
+		snprintf(path, sizeof(path), "%s/stat", de->d_name);
+		if (read_at(procfd, path, buf, sizeof(buf)) <= 0)
+			continue;
+		p = strrchr(buf, ')');
+		if (!p || sscanf(p + 1, " %c %d", &state, &ppid) != 2)
+			continue;
+		if (state == 'D' || ppid == 1)
+			dump_proc(de->d_name, t);
+	}
+	closedir(d);
+}
+
 static void logger(int fd, int kfd)
 {
 	char buf[8192];
 	size_t total = 0;
 	ssize_t r;
+	time_t start = time(NULL), last = start;
 
 	for (;;) {
+		time_t now;
+
 		r = read(kfd, buf, sizeof(buf));
 		if (r > 0) {
 			if (total + r > RAW_MAX)
@@ -110,11 +219,20 @@ static void logger(int fd, int kfd)
 		} else {
 			usleep(100000);
 		}
+
+		now = time(NULL);
+		if (now - last >= 5) {
+			last = now;
+			kmsg("<6>init-capture: alive t=%lds\n",
+			     (long)(now - start));
+			watch((int)(now - start));
+		}
 	}
 }
 
 static void cleanup(void)
 {
+	umount2(CAP_PROC, MNT_DETACH);
 	umount2(CAP_DEV, MNT_DETACH);
 	umount2(CAP_SYS, MNT_DETACH);
 }
@@ -122,16 +240,19 @@ static void cleanup(void)
 int main(int argc, char **argv)
 {
 	char dev[64], hdr[512];
-	int cfd = -1, kfd = -1, kwfd, mounted = 0;
+	int cfd = -1, kfd = -1, mounted = 0;
 	pid_t p;
 
 	mkdir(CAP_SYS, 0755);
 	mkdir(CAP_DEV, 0755);
+	mkdir(CAP_PROC, 0755);
 	if (mount("sysfs", CAP_SYS, "sysfs", 0, NULL))
 		goto exec;
 	mounted = 1;
 	if (mount("devtmpfs", CAP_DEV, "devtmpfs", 0, NULL))
 		goto exec;
+	if (!mount("proc", CAP_PROC, "proc", 0, NULL))
+		procfd = open(CAP_PROC, O_RDONLY | O_DIRECTORY);
 
 	if (wait_partition("cache", dev, sizeof(dev), 20000))
 		goto exec;
@@ -166,7 +287,6 @@ int main(int argc, char **argv)
 				     " <- " CAP_SYS "/class/block/%s\n", base);
 			write(kwfd, note, n);
 		}
-		close(kwfd);
 	}
 
 	p = fork();
@@ -180,12 +300,24 @@ int main(int argc, char **argv)
 
 	close(cfd);
 	close(kfd);
+	if (kwfd >= 0) {
+		close(kwfd);
+		kwfd = -1;
+	}
+	if (procfd >= 0) {
+		close(procfd);
+		procfd = -1;
+	}
 
 exec:
 	if (cfd >= 0)
 		close(cfd);
 	if (kfd >= 0)
 		close(kfd);
+	if (kwfd >= 0)
+		close(kwfd);
+	if (procfd >= 0)
+		close(procfd);
 	if (mounted)
 		cleanup();
 	execv("/init.real", argv);
