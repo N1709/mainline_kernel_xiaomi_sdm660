@@ -150,10 +150,22 @@ int main(int argc, char **argv)
 
 	kwfd = open(CAP_DEV "/kmsg", O_WRONLY);
 	if (kwfd >= 0) {
-		char note[96];
-		int n = snprintf(note, sizeof(note),
-				 "<6>init-capture: logging to %s\n", dev);
+		char note[512], lnk[256], *base;
+		int n;
+
+		base = strrchr(dev, '/');
+		base = base ? base + 1 : dev;
+		snprintf(lnk, sizeof(lnk), CAP_SYS "/class/block/%s", base);
+		n = snprintf(note, sizeof(note),
+			     "<6>init-capture: logging to %s\n", dev);
 		write(kwfd, note, n);
+		n = readlink(lnk, note, sizeof(note) - 1);
+		if (n > 0) {
+			note[n] = 0;
+			n = snprintf(note + n, sizeof(note) - n,
+				     " <- " CAP_SYS "/class/block/%s\n", base);
+			write(kwfd, note, n);
+		}
 		close(kwfd);
 	}
 
