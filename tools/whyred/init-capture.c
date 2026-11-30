@@ -28,6 +28,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -322,6 +323,49 @@ static void setprop_cold_boot(int t)
 	     r, prop_errno, prop_path_idx, t);
 }
 
+/*
+ * Android's second stage mounts tmpfs on /dev and relies on ueventd to
+ * create the device nodes.  On this GSI ueventd never creates the loop
+ * nodes, so apexd cannot activate the runtime APEX and zygote dies with
+ * status 127.  Create them from the kernel domain, which is permissive.
+ * init runs in its own mount namespace, so go through /proc/1/root.
+ */
+static int make_node(const char *dir, const char *name, mode_t mode,
+		     unsigned int maj, unsigned int min)
+{
+	char p[256];
+	struct stat st;
+
+	snprintf(p, sizeof(p), "%s/%s", dir, name);
+	if (!stat(p, &st))
+		return 0;
+	if (mknod(p, mode, makedev(maj, min)) < 0)
+		return -errno;
+	return 1;
+}
+
+static void make_loop_nodes(int t)
+{
+	static int done;
+	const char *dir = CAP_PROC "/1/root/dev";
+	char name[16];
+	int i, r;
+
+	if (done)
+		return;
+	r = make_node(dir, "loop-control", S_IFCHR | 0600, 10, 237);
+	if (r < 0 && r != -EEXIST) {
+		kmsg("<6>init-capture: mknod loop-control -> %d at t=%d\n", r, t);
+		return;
+	}
+	for (i = 0; i < 8; i++) {
+		snprintf(name, sizeof(name), "loop%d", i);
+		make_node(dir, name, S_IFBLK | 0600, 7, i);
+	}
+	done = 1;
+	kmsg("<6>init-capture: loop nodes ready in %s at t=%d\n", dir, t);
+}
+
 static void logger(int fd, int kfd)
 {
 	char buf[8192];
@@ -354,6 +398,8 @@ static void logger(int fd, int kfd)
 			watch((int)(now - start));
 			if (now - start >= 20 && now - start <= 40)
 				setprop_cold_boot((int)(now - start));
+			if (now - start >= 3)
+				make_loop_nodes((int)(now - start));
 		}
 	}
 }
