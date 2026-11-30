@@ -198,15 +198,20 @@ static int try_mount_write(const char *dev, const char *text, size_t len)
 	return -1;
 }
 
-static int partition_by_name(const char *want, char *out, size_t n)
+static int find_partition(const char *want, char *out, size_t n)
 {
-	int i;
+	DIR *d = opendir("/sys/class/block");
+	struct dirent *de;
 
-	for (i = 1; i < 128; i++) {
-		char p[128], u[768], *k, *e;
-		char name[64];
+	if (!d)
+		return -1;
+	while ((de = readdir(d))) {
+		char p[256], u[768], name[64], *k, *e;
 
-		snprintf(p, sizeof(p), "/sys/class/block/mmcblk0p%d/uevent", i);
+		if (strncmp(de->d_name, "mmcblk", 6))
+			continue;
+		snprintf(p, sizeof(p), "/sys/class/block/%s/uevent",
+			 de->d_name);
 		if (readfile(p, u, sizeof(u)) <= 0)
 			continue;
 		k = strstr(u, "PARTNAME=");
@@ -218,23 +223,51 @@ static int partition_by_name(const char *want, char *out, size_t n)
 			*e = 0;
 		snprintf(name, sizeof(name), "%s", k);
 		if (!strcmp(name, want)) {
-			snprintf(out, n, "/dev/mmcblk0p%d", i);
+			snprintf(out, n, "/dev/%s", de->d_name);
+			closedir(d);
 			return 0;
 		}
 	}
+	closedir(d);
 	return -1;
 }
 
-/* SD card first: removable and safe. Never touches mmcblk0 userdata. */
+static int find_removable(char *out, size_t n)
+{
+	DIR *d = opendir("/sys/block");
+	struct dirent *de;
+
+	if (!d)
+		return -1;
+	while ((de = readdir(d))) {
+		char p[256], v[16];
+
+		if (strncmp(de->d_name, "mmcblk", 6))
+			continue;
+		snprintf(p, sizeof(p), "/sys/block/%s/removable", de->d_name);
+		if (readfile(p, v, sizeof(v)) > 0 && v[0] == '1') {
+			snprintf(out, n, "/dev/%s", de->d_name);
+			closedir(d);
+			return 0;
+		}
+	}
+	closedir(d);
+	return -1;
+}
+
+/* SD card first: only a removable device is ever written. */
 static int save_sd(const char *text, size_t len)
 {
+	char disk[64];
 	int i;
 
+	if (find_removable(disk, sizeof(disk)))
+		return 0;
 	mkdir("/mnt", 0755);
 	for (i = 1; i <= 4; i++) {
-		char dev[64];
+		char dev[96];
 
-		snprintf(dev, sizeof(dev), "/dev/mmcblk1p%d", i);
+		snprintf(dev, sizeof(dev), "%sp%d", disk, i);
 		if (access(dev, F_OK))
 			continue;
 		if (try_mount_write(dev, text, len) == 0) {
@@ -243,29 +276,70 @@ static int save_sd(const char *text, size_t len)
 			return 1;
 		}
 	}
-	if (access("/dev/mmcblk1", F_OK) == 0 &&
-	    try_mount_write("/dev/mmcblk1", text, len) == 0) {
+	if (try_mount_write(disk, text, len) == 0) {
 		snprintf(saved_where, sizeof(saved_where),
-			 "SD /dev/mmcblk1:/whyred-klog.txt");
+			 "SD %s:/whyred-klog.txt", disk);
 		return 1;
 	}
+	return 0;
+}
+
+static int copy_raw(const char *src, const char *dst, size_t max)
+{
+	char buf[65536];
+	size_t total = 0;
+	ssize_t r;
+	int in, out;
+
+	in = open(src, O_RDONLY);
+	if (in < 0)
+		return -1;
+	out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (out < 0) {
+		close(in);
+		return -1;
+	}
+	while (total < max && (r = read(in, buf, sizeof(buf))) > 0) {
+		if (write_all(out, buf, r)) {
+			close(in);
+			close(out);
+			return -1;
+		}
+		total += r;
+	}
+	fsync(out);
+	close(out);
+	close(in);
 	return 0;
 }
 
 /* Cache partition is expendable; only the partition named "cache" is used. */
 static int save_cache(const char *text, size_t len)
 {
-	char dev[64] = "";
+	char dev[64] = "", boot[64] = "";
+	int ret = 0;
 
-	if (partition_by_name("cache", dev, sizeof(dev)))
+	if (find_partition("cache", dev, sizeof(dev)))
 		return 0;
 	mkdir("/mnt", 0755);
-	if (try_mount_write(dev, text, len) == 0) {
+	if (mount(dev, "/mnt", "ext4", 0, NULL))
+		return 0;
+	if (save_to_mount(text, len) == 0) {
+		if (!find_partition("boot", boot, sizeof(boot)))
+			copy_raw(boot, "/mnt/boot-stock.img", 64 << 20);
+		ret = 1;
 		snprintf(saved_where, sizeof(saved_where),
 			 "cache %s:/whyred-klog.txt", dev);
-		return 1;
 	}
-	return 0;
+	sync();
+	umount2("/mnt", MNT_DETACH);
+	return ret;
+}
+
+static void usb_step(const char *step, int rc)
+{
+	line("USB", "%s : rc=%d errno=%d (%s)", step, rc, errno,
+	     strerror(errno));
 }
 
 /* Best-effort USB CDC-ACM gadget; laptop reads /dev/ttyACM0. */
@@ -274,68 +348,108 @@ static int usb_gadget_up(void)
 	char udc[64] = "";
 	DIR *d = opendir("/sys/class/udc");
 	struct dirent *de;
+	int rc;
 
-	if (!d)
+	if (!d) {
+		usb_step("opendir udc", -1);
 		return -1;
+	}
 	while ((de = readdir(d)))
 		if (de->d_name[0] != '.') {
 			snprintf(udc, sizeof(udc), "%s", de->d_name);
 			break;
 		}
 	closedir(d);
-	if (!udc[0])
+	if (!udc[0]) {
+		usb_step("find udc", -1);
 		return -1;
+	}
 
-	mkdir("/sys/kernel/config", 0755);
-	mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
+	rc = mkdir("/sys/kernel/config", 0755);
+	usb_step("mkdir config", rc);
+	rc = mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
+	usb_step("mount configfs", rc);
 
-	if (mkdir("/sys/kernel/config/usb_gadget/g1", 0755) && errno != EEXIST)
+	/* A stale binding from an earlier run would make bind fail EBUSY. */
+	writefile("/sys/kernel/config/usb_gadget/g1/UDC", "\n");
+	rc = mkdir("/sys/kernel/config/usb_gadget/g1", 0755);
+	usb_step("gadget g1", rc);
+	if (rc && errno != EEXIST)
 		return -1;
-	writefile("/sys/kernel/config/usb_gadget/g1/idVendor", "0x18d1");
-	writefile("/sys/kernel/config/usb_gadget/g1/idProduct", "0x4ee7");
-	mkdir("/sys/kernel/config/usb_gadget/g1/strings/0x409", 0755);
-	writefile("/sys/kernel/config/usb_gadget/g1/strings/0x409/serialnumber",
-		  "whyred-mainline");
-	writefile("/sys/kernel/config/usb_gadget/g1/strings/0x409/manufacturer",
-		  "whyred");
-	writefile("/sys/kernel/config/usb_gadget/g1/strings/0x409/product",
-		  "whyred klog");
-	mkdir("/sys/kernel/config/usb_gadget/g1/configs/c.1", 0755);
-	mkdir("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0", 0755);
-	symlink("../../functions/acm.usb0",
-		"/sys/kernel/config/usb_gadget/g1/configs/c.1/acm.usb0");
+	rc = writefile("/sys/kernel/config/usb_gadget/g1/idVendor", "0x18d1");
+	usb_step("idVendor", rc);
+	rc = writefile("/sys/kernel/config/usb_gadget/g1/idProduct", "0x4ee7");
+	usb_step("idProduct", rc);
+	rc = mkdir("/sys/kernel/config/usb_gadget/g1/strings/0x409", 0755);
+	usb_step("strings", rc);
+	rc = writefile("/sys/kernel/config/usb_gadget/g1/strings/0x409/serialnumber",
+		       "whyred-mainline");
+	usb_step("serial", rc);
+	rc = mkdir("/sys/kernel/config/usb_gadget/g1/configs/c.1", 0755);
+	usb_step("config c.1", rc);
+	rc = mkdir("/sys/kernel/config/usb_gadget/g1/functions/acm.usb0", 0755);
+	usb_step("acm function", rc);
+	rc = symlink("../../functions/acm.usb0",
+		     "/sys/kernel/config/usb_gadget/g1/configs/c.1/acm.usb0");
+	usb_step("link acm", rc);
+	rc = writefile("/sys/kernel/config/usb_gadget/g1/UDC", udc);
+	usb_step("bind UDC", rc);
+	{
+		char p[128], st[64] = "?";
 
-	if (writefile("/sys/kernel/config/usb_gadget/g1/UDC", udc))
-		return -1;
+		snprintf(p, sizeof(p), "/sys/class/udc/%s/state", udc);
+		if (readfile(p, st, sizeof(st)) > 0)
+			line("USB", "udc state : %s", st);
+	}
 
 	sleep(1);
 	gs_fd = open("/dev/ttyGS0", O_RDWR | O_NONBLOCK);
+	usb_step("open ttyGS0", gs_fd < 0 ? -1 : 0);
 	return gs_fd >= 0 ? 0 : -1;
 }
+
+#define RING_LINES 16
 
 static void print_filtered(void)
 {
 	static const char *const keys[] = {
-		"panel", "td4310", "synaptics", "msm", "drm", "fb0",
-		"simple-framebuffer", "EEXIST", "duplicate", "backlight",
-		"dsi", "DSI", "regulator", "rmi4",
+		"mmc", "sdhci", "regulator", "defer", "rmi4", "i2c",
+		"dwc3", "udc", "panel", "td4310", "msm", "drm",
+		"backlight", "usb",
 	};
+	static const char *const skip[] = {
+		"simpledrm", "simple-framebuffer", "Fixed dependency",
+		"reserved mem",
+	};
+	char *ring[RING_LINES] = { 0 };
 	char *save = NULL, *ln = strtok_r(klog, "\n", &save);
-	int shown = 0;
+	int n = 0, i;
 
-	while (ln && shown < 20) {
-		size_t i;
+	while (ln) {
+		int match = 0, bad = 0;
 
-		for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-			if (strstr(ln, keys[i])) {
-				puts(ln);
-				shown++;
-				break;
-			}
+		for (i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); i++)
+			if (strstr(ln, keys[i]))
+				match = 1;
+		for (i = 0; i < (int)(sizeof(skip) / sizeof(skip[0])); i++)
+			if (strstr(ln, skip[i]))
+				bad = 1;
+		if (match && !bad) {
+			free(ring[n % RING_LINES]);
+			ring[n % RING_LINES] = strndup(ln, 180);
+			n++;
 		}
 		ln = strtok_r(NULL, "\n", &save);
 	}
-	printf("--- %d filtered lines ---\n", shown);
+
+	int count = n < RING_LINES ? n : RING_LINES;
+	int start = n - count;
+
+	for (i = 0; i < count; i++) {
+		puts(ring[(start + i) % RING_LINES]);
+		free(ring[(start + i) % RING_LINES]);
+	}
+	printf("--- %d of %d matched lines ---\n", count, n);
 }
 
 static void show_page(const char *text)
@@ -359,6 +473,9 @@ int main(void)
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 
+	/* Let deferred probes finish: eMMC and the PMIC regulators need it. */
+	sleep(6);
+
 	cap_begin();
 	puts("==============================================");
 	puts(" whyred mainline diagnostic");
@@ -368,6 +485,20 @@ int main(void)
 		note("cmdline", buf);
 	if (readfile("/proc/device-tree/model", buf, sizeof(buf)) > 0)
 		note("model", buf);
+
+	{
+		static const char *const names[] = {
+			"boot", "cache", "system", "vendor", "userdata"
+		};
+		size_t i;
+
+		for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			char p[64];
+
+			if (!find_partition(names[i], p, sizeof(p)))
+				line("INFO", "part %s : %s", names[i], p);
+		}
+	}
 
 	int fb = open("/dev/fb0", O_RDWR);
 	if (fb >= 0) {
