@@ -7,6 +7,13 @@
  * every attempt.  This wrapper starts a small logger that streams /dev/kmsg
  * straight into the raw cache partition (no filesystem needed), then execs
  * the real init.
+ *
+ * sysfs and devtmpfs are mounted on private directories and unmounted again
+ * before exec.  Android's first stage mounts /proc, /sys and /dev itself and
+ * aborts when they are already mounted:
+ *
+ *   init: mount("sysfs", "/sys", "sysfs", 0, NULL) failed Invalid argument
+ *   init: Init encountered errors starting first stage, aborting
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -23,9 +30,12 @@
 #define RAW_MAGIC "WYRCAP01"
 #define RAW_MAX (8 << 20)
 
+#define CAP_SYS "/capture-sys"
+#define CAP_DEV "/capture-dev"
+
 static int find_partition(const char *want, char *out, size_t n)
 {
-	DIR *d = opendir("/sys/class/block");
+	DIR *d = opendir(CAP_SYS "/class/block");
 	struct dirent *de;
 
 	if (!d)
@@ -35,7 +45,7 @@ static int find_partition(const char *want, char *out, size_t n)
 
 		if (strncmp(de->d_name, "mmcblk", 6))
 			continue;
-		snprintf(p, sizeof(p), "/sys/class/block/%s/uevent",
+		snprintf(p, sizeof(p), CAP_SYS "/class/block/%s/uevent",
 			 de->d_name);
 		int fd = open(p, O_RDONLY);
 		ssize_t r;
@@ -55,7 +65,7 @@ static int find_partition(const char *want, char *out, size_t n)
 		if (e)
 			*e = 0;
 		if (!strcmp(k, want)) {
-			snprintf(out, n, "/dev/%s", de->d_name);
+			snprintf(out, n, CAP_DEV "/%s", de->d_name);
 			closedir(d);
 			return 0;
 		}
@@ -80,29 +90,11 @@ static int wait_partition(const char *want, char *out, size_t n, int ms)
 	return -1;
 }
 
-static void logger(void)
+static void logger(int fd, int kfd)
 {
-	char dev[64], buf[8192];
-	int fd, kfd;
+	char buf[8192];
 	size_t total = 0;
 	ssize_t r;
-
-	if (wait_partition("cache", dev, sizeof(dev), 20000))
-		_exit(0);
-	fd = open(dev, O_WRONLY | O_SYNC);
-	if (fd < 0)
-		_exit(0);
-
-	char hdr[512];
-
-	memset(hdr, 0, sizeof(hdr));
-	memcpy(hdr, RAW_MAGIC, 8);
-	if (write(fd, hdr, sizeof(hdr)) != sizeof(hdr))
-		_exit(0);
-
-	kfd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
-	if (kfd < 0)
-		_exit(0);
 
 	for (;;) {
 		r = read(kfd, buf, sizeof(buf));
@@ -121,21 +113,69 @@ static void logger(void)
 	}
 }
 
+static void cleanup(void)
+{
+	umount2(CAP_DEV, MNT_DETACH);
+	umount2(CAP_SYS, MNT_DETACH);
+}
+
 int main(int argc, char **argv)
 {
+	char dev[64], hdr[512];
+	int cfd = -1, kfd = -1, kwfd, mounted = 0;
 	pid_t p;
 
-	mkdir("/proc", 0755);
-	mkdir("/sys", 0755);
-	mkdir("/dev", 0755);
-	mount("proc", "/proc", "proc", 0, NULL);
-	mount("sysfs", "/sys", "sysfs", 0, NULL);
-	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	mkdir(CAP_SYS, 0755);
+	mkdir(CAP_DEV, 0755);
+	if (mount("sysfs", CAP_SYS, "sysfs", 0, NULL))
+		goto exec;
+	mounted = 1;
+	if (mount("devtmpfs", CAP_DEV, "devtmpfs", 0, NULL))
+		goto exec;
+
+	if (wait_partition("cache", dev, sizeof(dev), 20000))
+		goto exec;
+
+	cfd = open(dev, O_WRONLY | O_SYNC);
+	if (cfd < 0)
+		goto exec;
+	memset(hdr, 0, sizeof(hdr));
+	memcpy(hdr, RAW_MAGIC, 8);
+	if (write(cfd, hdr, sizeof(hdr)) != sizeof(hdr))
+		goto exec;
+
+	kfd = open(CAP_DEV "/kmsg", O_RDONLY | O_NONBLOCK);
+	if (kfd < 0)
+		goto exec;
+
+	kwfd = open(CAP_DEV "/kmsg", O_WRONLY);
+	if (kwfd >= 0) {
+		char note[96];
+		int n = snprintf(note, sizeof(note),
+				 "<6>init-capture: logging to %s\n", dev);
+		write(kwfd, note, n);
+		close(kwfd);
+	}
 
 	p = fork();
-	if (p == 0)
-		logger();
+	if (p == 0) {
+		cleanup();
+		logger(cfd, kfd);
+		_exit(0);
+	}
+	if (p < 0)
+		goto exec;
 
+	close(cfd);
+	close(kfd);
+
+exec:
+	if (cfd >= 0)
+		close(cfd);
+	if (kfd >= 0)
+		close(kfd);
+	if (mounted)
+		cleanup();
 	execv("/init.real", argv);
 	return 127;
 }
