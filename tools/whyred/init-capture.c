@@ -21,12 +21,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -202,23 +205,98 @@ static void watch(int t)
  * The GSI is a user build, so androidboot.selinux=permissive is ignored and
  * vendor policy denies ueventd the cold_boot_done_prop set.  init then waits
  * for ro.cold_boot_done forever.  This helper was forked before the policy
- * was loaded and stays in the permissive kernel domain, so its setprop goes
- * through.
+ * was loaded and stays in the permissive kernel domain, so its property set
+ * goes through.  /dev is the same devtmpfs superblock as /capture-dev, so the
+ * property socket is reachable even when init has its own mount namespace.
  */
+#define PROP_NAME_MAX 32
+#define PROP_VALUE_MAX 92
+#define PROP_MSG_SETPROP2 0x00020001u
+
+static int prop_errno;
+
+static int write_all(int fd, const void *buf, size_t n)
+{
+	const char *p = buf;
+	ssize_t r;
+
+	while (n) {
+		r = write(fd, p, n);
+		if (r <= 0)
+			return -1;
+		p += r;
+		n -= r;
+	}
+	return 0;
+}
+
+static int read_all(int fd, void *buf, size_t n)
+{
+	char *p = buf;
+	ssize_t r;
+
+	while (n) {
+		r = read(fd, p, n);
+		if (r <= 0)
+			return -1;
+		p += r;
+		n -= r;
+	}
+	return 0;
+}
+
+static int prop_set(const char *name, const char *value)
+{
+	struct sockaddr_un sa;
+	uint32_t u, res;
+	char buf[256];
+	size_t n = 0, nl = strlen(name), vl = strlen(value);
+	int fd;
+
+	prop_errno = 0;
+	if (nl > PROP_NAME_MAX - 1 || vl > PROP_VALUE_MAX - 1)
+		return -1;
+
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		prop_errno = errno;
+		return -2;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path),
+		 "%s/socket/property_service", CAP_DEV);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		prop_errno = errno;
+		close(fd);
+		return -3;
+	}
+	u = PROP_MSG_SETPROP2;
+	memcpy(buf + n, &u, 4); n += 4;
+	u = nl;
+	memcpy(buf + n, &u, 4); n += 4;
+	memcpy(buf + n, name, nl); n += nl;
+	u = vl;
+	memcpy(buf + n, &u, 4); n += 4;
+	memcpy(buf + n, value, vl); n += vl;
+	if (write_all(fd, buf, n)) {
+		close(fd);
+		return -4;
+	}
+	if (read_all(fd, &res, 4)) {
+		close(fd);
+		return -5;
+	}
+	close(fd);
+	return (int)res;
+}
+
 static void setprop_cold_boot(int t)
 {
-	pid_t p;
-	int st = 0;
+	int r = prop_set("ro.cold_boot_done", "true");
 
-	p = fork();
-	if (p == 0) {
-		execl("/system/bin/setprop", "setprop",
-		      "ro.cold_boot_done", "true", (char *)NULL);
-		_exit(127);
-	}
-	if (p > 0 && waitpid(p, &st, 0) == p)
-		kmsg("<6>init-capture: setprop ro.cold_boot_done -> %d at t=%d\n",
-		     WIFEXITED(st) ? WEXITSTATUS(st) : -1, t);
+	kmsg("<6>init-capture: prop_set ro.cold_boot_done -> %d errno=%d at t=%d\n",
+	     r, prop_errno, t);
 }
 
 static void logger(int fd, int kfd)
@@ -260,8 +338,9 @@ static void logger(int fd, int kfd)
 static void cleanup(void)
 {
 	umount2(CAP_PROC, MNT_DETACH);
-	umount2(CAP_DEV, MNT_DETACH);
 	umount2(CAP_SYS, MNT_DETACH);
+	/* CAP_DEV stays mounted: the logger reaches the property socket
+	 * through it whatever namespace init ends up in. */
 }
 
 int main(int argc, char **argv)
