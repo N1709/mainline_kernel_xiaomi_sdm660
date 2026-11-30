@@ -411,8 +411,13 @@ static int save_cache(const char *text, size_t len)
 	if (find_partition("cache", dev, sizeof(dev)))
 		return 0;
 	mkdir("/mnt", 0755);
-	if (mount(dev, "/mnt", "ext4", 0, NULL))
-		return 0;
+	if (mount(dev, "/mnt", "ext4", 0, NULL)) {
+		int e = errno;
+
+		line("WARN", "cache mount %s failed: %s", dev, strerror(e));
+		if (mount(dev, "/mnt", "f2fs", 0, NULL))
+			return 0;
+	}
 	if (save_to_mount(text, len) == 0) {
 		if (!find_partition("boot", boot, sizeof(boot)))
 			copy_raw(boot, "/mnt/boot-stock.img", 64 << 20);
@@ -432,6 +437,33 @@ static int save_cache(const char *text, size_t len)
 	sync();
 	umount2("/mnt", MNT_DETACH);
 	return ret;
+}
+
+/*
+ * Last resort: cache may not hold a filesystem at all (mount failed above).
+ * The partition is expendable, so stream the log to it raw.  OrangeFox can
+ * read it back with dd, no filesystem needed.
+ */
+static int save_cache_raw(const char *text, size_t len)
+{
+	char dev[64] = "", hdr[512];
+	int fd;
+
+	if (find_partition("cache", dev, sizeof(dev)))
+		return 0;
+	fd = open(dev, O_WRONLY | O_SYNC);
+	if (fd < 0)
+		return 0;
+	memset(hdr, 0, sizeof(hdr));
+	memcpy(hdr, "WYREDLOG", 8);
+	if (write_all(fd, hdr, sizeof(hdr)) || write_all(fd, text, len)) {
+		close(fd);
+		return 0;
+	}
+	fsync(fd);
+	close(fd);
+	snprintf(saved_where, sizeof(saved_where), "cache raw %s", dev);
+	return 1;
 }
 
 static void usb_step(const char *step, int rc)
@@ -773,6 +805,8 @@ int main(void)
 	if (save_sd(klog, strlen(klog)))
 		ok("log saved", 1, saved_where);
 	else if (save_cache(klog, strlen(klog)))
+		ok("log saved", 1, saved_where);
+	else if (save_cache_raw(klog, strlen(klog)))
 		ok("log saved", 1, saved_where);
 	else if (usb_gadget_up() == 0) {
 		snprintf(saved_where, sizeof(saved_where),
