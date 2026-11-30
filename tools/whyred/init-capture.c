@@ -203,17 +203,18 @@ static void watch(int t)
 
 /*
  * The GSI is a user build, so androidboot.selinux=permissive is ignored and
- * vendor policy denies ueventd the cold_boot_done_prop set.  init then waits
- * for ro.cold_boot_done forever.  This helper was forked before the policy
- * was loaded and stays in the permissive kernel domain, so its property set
- * goes through.  /dev is the same devtmpfs superblock as /capture-dev, so the
- * property socket is reachable even when init has its own mount namespace.
+ * ueventd is denied the cold_boot_done_prop set; init then waits for
+ * ro.cold_boot_done forever.  This helper was forked before the policy was
+ * loaded and stays in the permissive kernel domain, so its property set goes
+ * through.  The socket lives on the tmpfs that first-stage init mounts over
+ * /dev, hence the plain path; /proc/1/root covers init switching namespaces.
  */
 #define PROP_NAME_MAX 32
 #define PROP_VALUE_MAX 92
 #define PROP_MSG_SETPROP2 0x00020001u
 
 static int prop_errno;
+static int prop_path_idx = -1;
 
 static int write_all(int fd, const void *buf, size_t n)
 {
@@ -245,32 +246,54 @@ static int read_all(int fd, void *buf, size_t n)
 	return 0;
 }
 
-static int prop_set(const char *name, const char *value)
+static int prop_connect(const char *path)
 {
 	struct sockaddr_un sa;
-	uint32_t u, res;
-	char buf[256];
-	size_t n = 0, nl = strlen(name), vl = strlen(value);
 	int fd;
-
-	prop_errno = 0;
-	if (nl > PROP_NAME_MAX - 1 || vl > PROP_VALUE_MAX - 1)
-		return -1;
 
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) {
 		prop_errno = errno;
-		return -2;
+		return -1;
 	}
 	memset(&sa, 0, sizeof(sa));
 	sa.sun_family = AF_UNIX;
-	snprintf(sa.sun_path, sizeof(sa.sun_path),
-		 "%s/socket/property_service", CAP_DEV);
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
 	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
 		prop_errno = errno;
 		close(fd);
-		return -3;
+		return -1;
 	}
+	return fd;
+}
+
+static int prop_set(const char *name, const char *value)
+{
+	static const char *const paths[] = {
+		"/dev/socket/property_service",
+		CAP_PROC "/1/root/dev/socket/property_service",
+	};
+	uint32_t u, res;
+	char buf[256];
+	size_t n = 0, nl = strlen(name), vl = strlen(value);
+	size_t i;
+	int fd = -1;
+
+	prop_errno = 0;
+	prop_path_idx = -1;
+	if (nl > PROP_NAME_MAX - 1 || vl > PROP_VALUE_MAX - 1)
+		return -1;
+
+	for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		fd = prop_connect(paths[i]);
+		if (fd >= 0) {
+			prop_path_idx = (int)i;
+			break;
+		}
+	}
+	if (fd < 0)
+		return -3;
+
 	u = PROP_MSG_SETPROP2;
 	memcpy(buf + n, &u, 4); n += 4;
 	u = nl;
@@ -295,8 +318,8 @@ static void setprop_cold_boot(int t)
 {
 	int r = prop_set("ro.cold_boot_done", "true");
 
-	kmsg("<6>init-capture: prop_set ro.cold_boot_done -> %d errno=%d at t=%d\n",
-	     r, prop_errno, t);
+	kmsg("<6>init-capture: prop_set ro.cold_boot_done -> %d errno=%d path=%d at t=%d\n",
+	     r, prop_errno, prop_path_idx, t);
 }
 
 static void logger(int fd, int kfd)
@@ -337,10 +360,10 @@ static void logger(int fd, int kfd)
 
 static void cleanup(void)
 {
-	umount2(CAP_PROC, MNT_DETACH);
 	umount2(CAP_SYS, MNT_DETACH);
-	/* CAP_DEV stays mounted: the logger reaches the property socket
-	 * through it whatever namespace init ends up in. */
+	umount2(CAP_DEV, MNT_DETACH);
+	/* CAP_PROC stays mounted: prop_set may reach init's property socket
+	 * through /capture-proc/1/root, and procfs accepts several mounts. */
 }
 
 int main(int argc, char **argv)
@@ -397,7 +420,9 @@ int main(int argc, char **argv)
 
 	p = fork();
 	if (p == 0) {
-		cleanup();
+		/* Do not cleanup(): the parent unmounts the private mounts
+		 * before exec.  The logger works from the inherited cache,
+		 * kmsg and /capture-proc descriptors alone. */
 		logger(cfd, kfd);
 		_exit(0);
 	}
