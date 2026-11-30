@@ -171,7 +171,8 @@ static void watch(int t)
 	if (procfd < 0)
 		return;
 	dump_proc("1", t);
-	fd = dup(procfd);
+	/* dup() would share the directory offset and leave later scans empty. */
+	fd = openat(procfd, ".", O_RDONLY | O_DIRECTORY);
 	if (fd < 0)
 		return;
 	d = fdopendir(fd);
