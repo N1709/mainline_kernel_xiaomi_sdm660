@@ -313,6 +313,95 @@ static int copy_raw(const char *src, const char *dst, size_t max)
 	return 0;
 }
 
+static int write_text(const char *path, const char *text, size_t len)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+	if (fd < 0)
+		return -1;
+	if (write_all(fd, text, len)) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+/*
+ * The kernel keeps the console of the previous boot in ramoops.  Copy it
+ * before anything else can overwrite it: this is how the Android boot
+ * failure is captured without a working USB gadget.
+ */
+static void dump_pstore(const char *mnt)
+{
+	DIR *d = opendir("/sys/fs/pstore");
+	struct dirent *de;
+
+	if (!d)
+		return;
+	while ((de = readdir(d))) {
+		char src[256], dst[256];
+
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(src, sizeof(src), "/sys/fs/pstore/%s", de->d_name);
+		snprintf(dst, sizeof(dst), "%s/pstore-%s", mnt, de->d_name);
+		copy_raw(src, dst, 4 << 20);
+	}
+	closedir(d);
+}
+
+static void dump_dir(const char *dir, const char *dst)
+{
+	DIR *d = opendir(dir);
+	struct dirent *de;
+	char buf[8192];
+	size_t n = 0;
+
+	if (!d) {
+		write_text(dst, "missing\n", 8);
+		return;
+	}
+	while ((de = readdir(d)) && n + 300 < sizeof(buf))
+		n += snprintf(buf + n, sizeof(buf) - n, "%s\n", de->d_name);
+	closedir(d);
+	write_text(dst, buf, n);
+}
+
+/* The installed Android version decides which ramdisk can boot it. */
+static void dump_android(const char *mnt)
+{
+	static const char *const parts[] = { "system", "vendor" };
+	size_t i;
+
+	mkdir("/rom", 0755);
+	for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+		char dev[64], p[128], dst[256], buf[16384];
+		const char *prop = "/rom/build.prop";
+		int n;
+
+		if (find_partition(parts[i], dev, sizeof(dev)))
+			continue;
+		if (mount(dev, "/rom", "ext4", MS_RDONLY, NULL))
+			continue;
+		if (access(prop, F_OK))
+			prop = "/rom/system/build.prop";
+		n = readfile(prop, buf, sizeof(buf));
+		if (n > 0) {
+			snprintf(dst, sizeof(dst), "%s/%s-build.prop", mnt,
+				 parts[i]);
+			write_text(dst, buf, n);
+		}
+		snprintf(p, sizeof(p), "/rom/etc/init/hw");
+		snprintf(dst, sizeof(dst), "%s/%s-init-hw.txt", mnt, parts[i]);
+		dump_dir(p, dst);
+		snprintf(p, sizeof(p), "/rom/etc/init");
+		snprintf(dst, sizeof(dst), "%s/%s-init.txt", mnt, parts[i]);
+		dump_dir(p, dst);
+		umount2("/rom", MNT_DETACH);
+	}
+}
+
 /* Cache partition is expendable; only the partition named "cache" is used. */
 static int save_cache(const char *text, size_t len)
 {
@@ -327,6 +416,15 @@ static int save_cache(const char *text, size_t len)
 	if (save_to_mount(text, len) == 0) {
 		if (!find_partition("boot", boot, sizeof(boot)))
 			copy_raw(boot, "/mnt/boot-stock.img", 64 << 20);
+		{
+			char cbuf[1024];
+			int n = readfile("/proc/cmdline", cbuf, sizeof(cbuf));
+
+			if (n > 0)
+				write_text("/mnt/cmdline.txt", cbuf, n);
+		}
+		dump_pstore("/mnt");
+		dump_android("/mnt");
 		ret = 1;
 		snprintf(saved_where, sizeof(saved_where),
 			 "cache %s:/whyred-klog.txt", dev);
@@ -459,6 +557,83 @@ static void show_page(const char *text)
 	fflush(stdout);
 }
 
+/* Full GPT name -> device map; the Android fstab needs the real numbers. */static void list_partitions(void)
+{
+	DIR *d = opendir("/sys/class/block");
+	struct dirent *de;
+
+	if (!d)
+		return;
+	while ((de = readdir(d))) {
+		char p[256], u[768], name[64] = "";
+		char *k, *e;
+		unsigned long long sectors = 0;
+
+		if (strncmp(de->d_name, "mmcblk", 6))
+			continue;
+		snprintf(p, sizeof(p), "/sys/class/block/%s/uevent",
+			 de->d_name);
+		if (readfile(p, u, sizeof(u)) <= 0)
+			continue;
+		k = strstr(u, "PARTNAME=");
+		if (k) {
+			k += strlen("PARTNAME=");
+			e = strchr(k, '\n');
+			if (e)
+				*e = 0;
+			snprintf(name, sizeof(name), "%s", k);
+		}
+		snprintf(p, sizeof(p), "/sys/class/block/%s/size",
+			 de->d_name);
+		if (readfile(p, u, sizeof(u)) > 0)
+			sectors = strtoull(u, NULL, 10);
+		line("INFO", "blk %s %s %.1f MiB", de->d_name,
+		     name[0] ? name : "-", sectors * 512.0 / (1 << 20));
+	}
+	closedir(d);
+}
+
+/*
+ * Print the end of the previous boot's console (ramoops).  The phone can be
+ * photographed right here, so a failed Android boot explains itself.
+ */
+static void pstore_tail(void)
+{
+	static const char *const paths[] = {
+		"/sys/fs/pstore/console-ramoops-0",
+		"/sys/fs/pstore/console-ramoops",
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		char *buf = malloc(2 << 20);
+		char *p, *end;
+		int n, lines = 0;
+
+		if (!buf)
+			return;
+		n = readfile(paths[i], buf, 2 << 20);
+		if (n <= 0) {
+			free(buf);
+			continue;
+		}
+		end = buf + n;
+		p = end;
+		while (p > buf && lines < 24) {
+			p--;
+			if (*p == '\n')
+				lines++;
+		}
+		printf("\n--- previous boot console tail (%s) ---\n",
+		       paths[i]);
+		fwrite(p, 1, end - p, stdout);
+		printf("--- end ---\n");
+		free(buf);
+		return;
+	}
+	printf("\n--- pstore: no previous console ---\n");
+}
+
 int main(void)
 {
 	char buf[512];
@@ -499,6 +674,7 @@ int main(void)
 				line("INFO", "part %s : %s", names[i], p);
 		}
 	}
+	list_partitions();
 
 	int fb = open("/dev/fb0", O_RDWR);
 	if (fb >= 0) {
@@ -612,6 +788,7 @@ int main(void)
 		printf(" log: %s\n", saved_where);
 	printf(" pages alternate every 20 s\n");
 	printf("==============================================\n");
+	pstore_tail();
 	page1 = cap_end(&p1len);
 	if (!page1)
 		page1 = "page 1 allocation failed\n";
