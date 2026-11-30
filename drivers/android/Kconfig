@@ -14,6 +14,14 @@ config ANDROID_BINDER_IPC
 	  Android process, using Binder to identify, invoke and pass arguments
 	  between said processes.
 
+config ION_COMPAT
+	bool "ION ioctl compatibility shim over dma-buf heaps"
+	depends on DMABUF_HEAPS
+	help
+	  Provides /dev/ion with the historical ION ioctl ABI, implemented on
+	  top of the mainline dma-buf heaps.  Needed by vendor Android
+	  userspace that still opens /dev/ion for gralloc and media buffers.
+
 config ANDROID_BINDER_IPC_RUST
 	bool "Rust version of Android Binder IPC Driver"
 	depends on RUST && MMU && NET && !ANDROID_BINDER_IPC
