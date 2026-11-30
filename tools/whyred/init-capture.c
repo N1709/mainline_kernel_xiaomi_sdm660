@@ -366,6 +366,31 @@ static void make_loop_nodes(int t)
 	kmsg("<6>init-capture: loop nodes ready in %s at t=%d\n", dir, t);
 }
 
+/*
+ * The GSI is a user build, so init ignores androidboot.selinux=permissive
+ * and forces enforcing.  ueventd is then denied setting ro.cold_boot_done
+ * when its coldboot finishes and init waits for that property forever.
+ * The kernel domain is permissive, so flip the global switch from the
+ * logger until the boot is far enough along.
+ */
+static void set_permissive(int t)
+{
+	static int logged;
+	const char *p = CAP_PROC "/1/root/sys/fs/selinux/enforce";
+	int fd;
+
+	if (t > 120)
+		return;
+	fd = open(p, O_WRONLY);
+	if (fd < 0)
+		return;
+	if (write(fd, "0", 1) == 1 && !logged) {
+		logged = 1;
+		kmsg("<6>init-capture: selinux permissive at t=%d\n", t);
+	}
+	close(fd);
+}
+
 static void logger(int fd, int kfd)
 {
 	char buf[8192];
@@ -400,6 +425,7 @@ static void logger(int fd, int kfd)
 				setprop_cold_boot((int)(now - start));
 			if (now - start >= 3)
 				make_loop_nodes((int)(now - start));
+			set_permissive((int)(now - start));
 		}
 	}
 }
