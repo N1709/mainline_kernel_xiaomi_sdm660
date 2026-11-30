@@ -41,6 +41,7 @@
 #define CAP_SYS "/capture-sys"
 #define CAP_DEV "/capture-dev"
 #define CAP_PROC "/capture-proc"
+#define CAP_PSTORE "/capture-pstore"
 
 static int kwfd = -1;
 static int procfd = -1;
@@ -391,6 +392,44 @@ static void set_permissive(int t)
 	close(fd);
 }
 
+/*
+ * If the previous boot ended in a panic the phone simply reset and the
+ * only copy of the console is the one ramoops keeps in reserved memory.
+ * Copy it into the cache log before init.real starts, so the crash is
+ * readable from recovery instead of being a silent reboot.
+ */
+static void dump_pstore(int cfd)
+{
+	DIR *d;
+	struct dirent *de;
+	char p[256], buf[4096];
+	ssize_t n;
+	int fd, wrote = 0;
+
+	if (mount("pstore", CAP_PSTORE, "pstore", 0, NULL))
+		return;
+	d = opendir(CAP_PSTORE);
+	if (!d)
+		return;
+	while ((de = readdir(d))) {
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(p, sizeof(p), "%s/%s", CAP_PSTORE, de->d_name);
+		fd = open(p, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = snprintf(buf, sizeof(buf), "\n=== pstore %s ===\n", de->d_name);
+		write(cfd, buf, n);
+		while ((n = read(fd, buf, sizeof(buf))) > 0)
+			write(cfd, buf, n);
+		close(fd);
+		wrote = 1;
+	}
+	closedir(d);
+	if (wrote)
+		write(cfd, "\n=== pstore end ===\n", 20);
+}
+
 static void logger(int fd, int kfd)
 {
 	char buf[8192];
@@ -447,6 +486,7 @@ int main(int argc, char **argv)
 	mkdir(CAP_SYS, 0755);
 	mkdir(CAP_DEV, 0755);
 	mkdir(CAP_PROC, 0755);
+	mkdir(CAP_PSTORE, 0755);
 	if (mount("sysfs", CAP_SYS, "sysfs", 0, NULL))
 		goto exec;
 	mounted = 1;
@@ -465,6 +505,8 @@ int main(int argc, char **argv)
 	memcpy(hdr, RAW_MAGIC, 8);
 	if (write(cfd, hdr, sizeof(hdr)) != sizeof(hdr))
 		goto exec;
+
+	dump_pstore(cfd);
 
 	kfd = open(CAP_DEV "/kmsg", O_RDONLY | O_NONBLOCK);
 	if (kfd < 0)
