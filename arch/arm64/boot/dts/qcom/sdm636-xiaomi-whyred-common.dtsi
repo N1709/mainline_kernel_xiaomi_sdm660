@@ -784,7 +784,7 @@
 
 				system {
 					compatible = "android,system";
-					dev = "/dev/block/by-name/system";
+					dev = "/dev/mmcblk1p61";
 					type = "ext4";
 					mnt_flags = "ro,barrier=1";
 					fsmgr_flags = "wait";
@@ -793,7 +793,7 @@
 
 				vendor {
 					compatible = "android,vendor";
-					dev = "/dev/block/by-name/vendor";
+					dev = "/dev/mmcblk1p62";
 					type = "ext4";
 					mnt_flags = "ro,barrier=1";
 					fsmgr_flags = "wait";
