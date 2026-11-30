@@ -64,6 +64,22 @@ static int find_partition(const char *want, char *out, size_t n)
 	return -1;
 }
 
+/*
+ * The wrapper runs before the eMMC partitions are enumerated: on whyred
+ * /init starts at 1.83 s while mmcblk1p1..p64 only show up around 2.00 s.
+ * Wait for the cache partition instead of giving up on the first scan.
+ */
+static int wait_partition(const char *want, char *out, size_t n, int ms)
+{
+	while (ms > 0) {
+		if (!find_partition(want, out, n))
+			return 0;
+		usleep(100000);
+		ms -= 100;
+	}
+	return -1;
+}
+
 static void logger(void)
 {
 	char dev[64], buf[8192];
@@ -71,7 +87,7 @@ static void logger(void)
 	size_t total = 0;
 	ssize_t r;
 
-	if (find_partition("cache", dev, sizeof(dev)))
+	if (wait_partition("cache", dev, sizeof(dev), 20000))
 		_exit(0);
 	fd = open(dev, O_WRONLY | O_SYNC);
 	if (fd < 0)
