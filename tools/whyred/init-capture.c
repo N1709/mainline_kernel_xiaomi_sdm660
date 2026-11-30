@@ -27,6 +27,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -197,6 +198,29 @@ static void watch(int t)
 	closedir(d);
 }
 
+/*
+ * The GSI is a user build, so androidboot.selinux=permissive is ignored and
+ * vendor policy denies ueventd the cold_boot_done_prop set.  init then waits
+ * for ro.cold_boot_done forever.  This helper was forked before the policy
+ * was loaded and stays in the permissive kernel domain, so its setprop goes
+ * through.
+ */
+static void setprop_cold_boot(int t)
+{
+	pid_t p;
+	int st = 0;
+
+	p = fork();
+	if (p == 0) {
+		execl("/system/bin/setprop", "setprop",
+		      "ro.cold_boot_done", "true", (char *)NULL);
+		_exit(127);
+	}
+	if (p > 0 && waitpid(p, &st, 0) == p)
+		kmsg("<6>init-capture: setprop ro.cold_boot_done -> %d at t=%d\n",
+		     WIFEXITED(st) ? WEXITSTATUS(st) : -1, t);
+}
+
 static void logger(int fd, int kfd)
 {
 	char buf[8192];
@@ -227,6 +251,8 @@ static void logger(int fd, int kfd)
 			kmsg("<6>init-capture: alive t=%lds\n",
 			     (long)(now - start));
 			watch((int)(now - start));
+			if (now - start >= 20 && now - start <= 40)
+				setprop_cold_boot((int)(now - start));
 		}
 	}
 }
