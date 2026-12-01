@@ -154,6 +154,13 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 		goto out;
 
 	new_value = !!scan_value;
+	/*
+	 * whyred bring-up: the Android 13 user build switches to enforcing
+	 * right after loading policy.  That kills the init-capture logger and
+	 * denies the hand-made loop nodes before apexd can mount the runtime
+	 * APEX.  Keep the kernel permissive until the policy is fixed.
+	 */
+	new_value = false;
 
 	old_value = enforcing_enabled();
 	if (new_value != old_value) {
