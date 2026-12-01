@@ -20,7 +20,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +32,8 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <linux/watchdog.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -234,6 +235,18 @@ static int write_all(int fd, const void *buf, size_t n)
 	return 0;
 }
 
+static int zero_cache(int fd, size_t n)
+{
+	static const char z[4096];
+	size_t i;
+
+	for (i = 0; i < n; i += sizeof(z)) {
+		if (write_all(fd, z, sizeof(z)))
+			return -1;
+	}
+	return 0;
+}
+
 static int read_all(int fd, void *buf, size_t n)
 {
 	char *p = buf;
@@ -364,50 +377,12 @@ static int make_loop_nodes(int t)
 	return 1;
 }
 
-/* Same nodes, but after joining init's mount namespace: /dev is init's. */
-static int make_loop_nodes_direct(int t)
+/* Keep the bootloader's watchdog alive while userspace is still starting. */
+static int pet_watchdog(int wfd)
 {
-	char name[16];
-	int i, r;
-
-	r = make_node("/dev", "loop-control", S_IFCHR | 0600, 10, 237);
-	if (r < 0 && r != -EEXIST)
-		return r;
-	for (i = 0; i < 8; i++) {
-		snprintf(name, sizeof(name), "loop%d", i);
-		make_node("/dev", name, S_IFBLK | 0600, 7, i);
-	}
-	(void)t;
-	return 1;
-}
-
-/* Enter pid 1's mount namespace so /dev and /sys are the live ones. */
-static int join_init_mnt(void)
-{
-	int fd, r, e;
-
-	fd = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return -errno;
-	r = setns(fd, CLONE_NEWNS);
-	e = errno;
-	close(fd);
-	return r ? -e : 0;
-}
-
-static int set_permissive_direct(int t)
-{
-	int fd, r = 0;
-
-	if (t > 300)
+	if (wfd < 0)
 		return 0;
-	fd = open("/sys/fs/selinux/enforce", O_WRONLY);
-	if (fd >= 0) {
-		if (write(fd, "0", 1) == 1)
-			r = 1;
-		close(fd);
-	}
-	return r;
+	return ioctl(wfd, WDIOC_KEEPALIVE, 0) == 0;
 }
 
 /*
@@ -480,30 +455,27 @@ static void dump_pstore(int cfd)
 
 /*
  * The logger is the only child that survives long enough to matter: it
- * keeps reading /dev/kmsg, joins init's mount namespace and keeps the loop
- * nodes and the global SELinux mode in sync.  Heartbeats go straight to the
- * cache log so a silent death is visible on the next recovery boot.
+ * keeps reading /dev/kmsg, recreates the loop nodes through the private
+ * procfs mount (which cleanup() deliberately keeps) and pets the watchdog.
+ * Heartbeats go straight to the cache log so a silent death is visible on
+ * the next recovery boot.
  */
-static void logger(int fd, int kfd)
+static void logger(int fd, int kfd, int wfd)
 {
 	char buf[8192];
 	size_t total = 0;
 	ssize_t r;
 	time_t start = time(NULL), last = start, last_fix = 0;
-	int ns_ok = 0, loops = 0, perm = 0;
+	int loops = 0, wdt = 0;
 
 	for (;;) {
 		time_t now = time(NULL);
 		int t = (int)(now - start);
 
-		if (now - last_fix >= 1) {
-			int nr;
-
+		if (now != last_fix) {
 			last_fix = now;
-			nr = join_init_mnt();
-			ns_ok = (nr == 0);
-			perm = set_permissive_direct(t);
-			if (make_loop_nodes_direct(t) > 0)
+			wdt = pet_watchdog(wfd);
+			if (make_loop_nodes(t) > 0)
 				loops = 1;
 		}
 
@@ -514,14 +486,12 @@ static void logger(int fd, int kfd)
 			if (write_all(fd, buf, r)) {
 				/* Never let one bad record block the
 				 * heartbeat/fixup path forever. */
-				set_permissive_direct(t);
 				usleep(50000);
 			} else {
 				fsync(fd);
 				total += r;
 			}
 		} else if (r < 0 && (errno == EPERM || errno == EACCES)) {
-			set_permissive_direct(t);
 			usleep(100000);
 		} else if (r < 0 && errno != EAGAIN && errno != EINTR) {
 			_exit(0);
@@ -531,18 +501,18 @@ static void logger(int fd, int kfd)
 
 		now = time(NULL);
 		if (now - last >= 5) {
-			char m[160];
+			char m[192];
 			int n;
 
 			last = now;
-			kmsg("<6>init-capture: alive t=%lds loop=%d perm=%d ns=%d\n",
-			     (long)(now - start), loops, perm, ns_ok);
+			kmsg("<6>init-capture: alive t=%lds loop=%d wdt=%d\n",
+			     (long)(now - start), loops, wdt);
 			watch((int)(now - start));
 			if (now - start >= 20 && now - start <= 40)
 				setprop_cold_boot((int)(now - start));
 			n = snprintf(m, sizeof(m),
-				     "\nINITCAP t=%d loop=%d perm=%d ns=%d\n",
-				     (int)(now - start), loops, perm, ns_ok);
+				     "\nINITCAP t=%d loop=%d wdt=%d\n",
+				     (int)(now - start), loops, wdt);
 			write_all(fd, m, n);
 			fsync(fd);
 		}
@@ -560,7 +530,7 @@ static void cleanup(void)
 int main(int argc, char **argv)
 {
 	char dev[64], hdr[512];
-	int cfd = -1, kfd = -1, mounted = 0;
+	int cfd = -1, kfd = -1, wfd = -1, mounted = 0;
 	pid_t p;
 
 	mkdir(CAP_SYS, 0755);
@@ -572,6 +542,8 @@ int main(int argc, char **argv)
 	mounted = 1;
 	if (mount("devtmpfs", CAP_DEV, "devtmpfs", 0, NULL))
 		goto exec;
+	wfd = open(CAP_DEV "/watchdog", O_WRONLY | O_CLOEXEC);
+	pet_watchdog(wfd);
 	if (!mount("proc", CAP_PROC, "proc", 0, NULL))
 		procfd = open(CAP_PROC, O_RDONLY | O_DIRECTORY);
 
@@ -585,13 +557,23 @@ int main(int argc, char **argv)
 	memcpy(hdr, RAW_MAGIC, 8);
 	if (write(cfd, hdr, sizeof(hdr)) != sizeof(hdr))
 		goto exec;
+	if (zero_cache(cfd, 1 << 20))
+		goto exec;
+	pet_watchdog(wfd);
+	{
+		char m[64];
+		int n = snprintf(m, sizeof(m),
+				 "\n=== init-capture boot %ld ===\n",
+				 (long)time(NULL));
+		if (write_all(cfd, m, n))
+			goto exec;
+	}
 
 	dump_pstore(cfd);
 
 	kfd = open(CAP_DEV "/kmsg", O_RDONLY | O_NONBLOCK);
 	if (kfd < 0)
 		goto exec;
-
 	kwfd = open(CAP_DEV "/kmsg", O_WRONLY);
 	if (kwfd >= 0) {
 		char note[512], lnk[256], *base;
@@ -617,7 +599,7 @@ int main(int argc, char **argv)
 		/* Do not cleanup(): the parent unmounts the private mounts
 		 * before exec.  The logger works from the inherited cache,
 		 * kmsg and /capture-proc descriptors alone. */
-		logger(cfd, kfd);
+		logger(cfd, kfd, wfd);
 		_exit(0);
 	}
 	if (p < 0)
@@ -625,6 +607,10 @@ int main(int argc, char **argv)
 
 	close(cfd);
 	close(kfd);
+	if (wfd >= 0) {
+		close(wfd);
+		wfd = -1;
+	}
 	if (kwfd >= 0) {
 		close(kwfd);
 		kwfd = -1;
@@ -639,6 +625,8 @@ exec:
 		close(cfd);
 	if (kfd >= 0)
 		close(kfd);
+	if (wfd >= 0)
+		close(wfd);
 	if (kwfd >= 0)
 		close(kwfd);
 	if (procfd >= 0)
