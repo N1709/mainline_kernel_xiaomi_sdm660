@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -363,6 +364,52 @@ static int make_loop_nodes(int t)
 	return 1;
 }
 
+/* Same nodes, but after joining init's mount namespace: /dev is init's. */
+static int make_loop_nodes_direct(int t)
+{
+	char name[16];
+	int i, r;
+
+	r = make_node("/dev", "loop-control", S_IFCHR | 0600, 10, 237);
+	if (r < 0 && r != -EEXIST)
+		return r;
+	for (i = 0; i < 8; i++) {
+		snprintf(name, sizeof(name), "loop%d", i);
+		make_node("/dev", name, S_IFBLK | 0600, 7, i);
+	}
+	(void)t;
+	return 1;
+}
+
+/* Enter pid 1's mount namespace so /dev and /sys are the live ones. */
+static int join_init_mnt(void)
+{
+	int fd, r, e;
+
+	fd = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	r = setns(fd, CLONE_NEWNS);
+	e = errno;
+	close(fd);
+	return r ? -e : 0;
+}
+
+static int set_permissive_direct(int t)
+{
+	int fd, r = 0;
+
+	if (t > 300)
+		return 0;
+	fd = open("/sys/fs/selinux/enforce", O_WRONLY);
+	if (fd >= 0) {
+		if (write(fd, "0", 1) == 1)
+			r = 1;
+		close(fd);
+	}
+	return r;
+}
+
 /*
  * The GSI is a user build, so init ignores androidboot.selinux=permissive
  * and forces enforcing.  ueventd is then denied setting ro.cold_boot_done
@@ -431,36 +478,50 @@ static void dump_pstore(int cfd)
 		write(cfd, "\n=== pstore end ===\n", 20);
 }
 
+/*
+ * The logger is the only child that survives long enough to matter: it
+ * keeps reading /dev/kmsg, joins init's mount namespace and keeps the loop
+ * nodes and the global SELinux mode in sync.  Heartbeats go straight to the
+ * cache log so a silent death is visible on the next recovery boot.
+ */
 static void logger(int fd, int kfd)
 {
 	char buf[8192];
 	size_t total = 0;
 	ssize_t r;
-	time_t start = time(NULL), last = start;
+	time_t start = time(NULL), last = start, last_fix = 0;
+	int ns_ok = 0, loops = 0, perm = 0;
 
 	for (;;) {
-		time_t now;
+		time_t now = time(NULL);
+		int t = (int)(now - start);
+
+		if (now - last_fix >= 1) {
+			int nr;
+
+			last_fix = now;
+			nr = join_init_mnt();
+			ns_ok = (nr == 0);
+			perm = set_permissive_direct(t);
+			if (make_loop_nodes_direct(t) > 0)
+				loops = 1;
+		}
 
 		r = read(kfd, buf, sizeof(buf));
 		if (r > 0) {
 			if (total + r > RAW_MAX)
 				_exit(0);
 			if (write_all(fd, buf, r)) {
-				if (errno == EPERM || errno == EACCES) {
-					set_permissive((int)(time(NULL) - start));
-					if (write_all(fd, buf, r)) {
-						usleep(100000);
-						continue;
-					}
-				} else {
-					usleep(100000);
-					continue;
-				}
+				/* Never let one bad record block the
+				 * heartbeat/fixup path forever. */
+				set_permissive_direct(t);
+				usleep(50000);
+			} else {
+				fsync(fd);
+				total += r;
 			}
-			fsync(fd);
-			total += r;
 		} else if (r < 0 && (errno == EPERM || errno == EACCES)) {
-			set_permissive((int)(time(NULL) - start));
+			set_permissive_direct(t);
 			usleep(100000);
 		} else if (r < 0 && errno != EAGAIN && errno != EINTR) {
 			_exit(0);
@@ -470,58 +531,21 @@ static void logger(int fd, int kfd)
 
 		now = time(NULL);
 		if (now - last >= 5) {
-			last = now;
-			kmsg("<6>init-capture: alive t=%lds\n",
-			     (long)(now - start));
-			watch((int)(now - start));
-			if (now - start >= 20 && now - start <= 40)
-				setprop_cold_boot((int)(now - start));
-			if (now - start >= 3)
-				make_loop_nodes((int)(now - start));
-			set_permissive((int)(now - start));
-		}
-	}
-}
-
-/*
- * Dedicated fixup child.  It never reads /dev/kmsg, so it survives the
- * switch to SELinux enforcing; it keeps the global mode permissive and
- * (re)creates the loop device nodes in whatever /dev init has mounted.
- * ueventd cannot run until the runtime APEX supplies the linker, so these
- * nodes are the only way to break the bootstrap deadlock.
- */
-static void fixup(int fd)
-{
-	time_t start = time(NULL), last_hb = 0;
-	int loops = 0;
-
-	for (;;) {
-		time_t now = time(NULL);
-		int t = (int)(now - start);
-		int perm, r;
-
-		if (t > 180)
-			_exit(0);
-
-		perm = set_permissive(t);
-		r = make_loop_nodes(t);
-		if (r > 0 && !loops) {
-			loops = 1;
-			kmsg("<6>init-capture: loop nodes ready at t=%d\n", t);
-		}
-
-		if (now - last_hb >= 5) {
 			char m[160];
 			int n;
 
-			last_hb = now;
+			last = now;
+			kmsg("<6>init-capture: alive t=%lds loop=%d perm=%d ns=%d\n",
+			     (long)(now - start), loops, perm, ns_ok);
+			watch((int)(now - start));
+			if (now - start >= 20 && now - start <= 40)
+				setprop_cold_boot((int)(now - start));
 			n = snprintf(m, sizeof(m),
-				     "\nINITCAP t=%d loop=%d perm=%d r=%d\n",
-				     t, loops, perm, r);
+				     "\nINITCAP t=%d loop=%d perm=%d ns=%d\n",
+				     (int)(now - start), loops, perm, ns_ok);
 			write_all(fd, m, n);
 			fsync(fd);
 		}
-		usleep(200000);
 	}
 }
 
@@ -598,12 +622,6 @@ int main(int argc, char **argv)
 	}
 	if (p < 0)
 		goto exec;
-
-	p = fork();
-	if (p == 0) {
-		fixup(cfd);
-		_exit(0);
-	}
 
 	close(cfd);
 	close(kfd);
