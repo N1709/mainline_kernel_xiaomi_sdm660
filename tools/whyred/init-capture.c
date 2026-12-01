@@ -345,26 +345,22 @@ static int make_node(const char *dir, const char *name, mode_t mode,
 	return 1;
 }
 
-static void make_loop_nodes(int t)
+static int make_loop_nodes(int t)
 {
-	static int done;
 	const char *dir = CAP_PROC "/1/root/dev";
 	char name[16];
 	int i, r;
 
-	if (done)
-		return;
 	r = make_node(dir, "loop-control", S_IFCHR | 0600, 10, 237);
 	if (r < 0 && r != -EEXIST) {
 		kmsg("<6>init-capture: mknod loop-control -> %d at t=%d\n", r, t);
-		return;
+		return r;
 	}
 	for (i = 0; i < 8; i++) {
 		snprintf(name, sizeof(name), "loop%d", i);
 		make_node(dir, name, S_IFBLK | 0600, 7, i);
 	}
-	done = 1;
-	kmsg("<6>init-capture: loop nodes ready in %s at t=%d\n", dir, t);
+	return 1;
 }
 
 /*
@@ -374,22 +370,27 @@ static void make_loop_nodes(int t)
  * The kernel domain is permissive, so flip the global switch from the
  * logger until the boot is far enough along.
  */
-static void set_permissive(int t)
+static int set_permissive(int t)
 {
 	static int logged;
 	const char *p = CAP_PROC "/1/root/sys/fs/selinux/enforce";
 	int fd;
 
 	if (t > 120)
-		return;
+		return 0;
 	fd = open(p, O_WRONLY);
 	if (fd < 0)
-		return;
-	if (write(fd, "0", 1) == 1 && !logged) {
-		logged = 1;
-		kmsg("<6>init-capture: selinux permissive at t=%d\n", t);
+		return 0;
+	if (write(fd, "0", 1) == 1) {
+		if (!logged) {
+			logged = 1;
+			kmsg("<6>init-capture: selinux permissive at t=%d\n", t);
+		}
+		close(fd);
+		return 1;
 	}
 	close(fd);
+	return 0;
 }
 
 /*
@@ -444,10 +445,23 @@ static void logger(int fd, int kfd)
 		if (r > 0) {
 			if (total + r > RAW_MAX)
 				_exit(0);
-			if (write(fd, buf, r) != r)
-				_exit(0);
+			if (write_all(fd, buf, r)) {
+				if (errno == EPERM || errno == EACCES) {
+					set_permissive((int)(time(NULL) - start));
+					if (write_all(fd, buf, r)) {
+						usleep(100000);
+						continue;
+					}
+				} else {
+					usleep(100000);
+					continue;
+				}
+			}
 			fsync(fd);
 			total += r;
+		} else if (r < 0 && (errno == EPERM || errno == EACCES)) {
+			set_permissive((int)(time(NULL) - start));
+			usleep(100000);
 		} else if (r < 0 && errno != EAGAIN && errno != EINTR) {
 			_exit(0);
 		} else {
@@ -466,6 +480,48 @@ static void logger(int fd, int kfd)
 				make_loop_nodes((int)(now - start));
 			set_permissive((int)(now - start));
 		}
+	}
+}
+
+/*
+ * Dedicated fixup child.  It never reads /dev/kmsg, so it survives the
+ * switch to SELinux enforcing; it keeps the global mode permissive and
+ * (re)creates the loop device nodes in whatever /dev init has mounted.
+ * ueventd cannot run until the runtime APEX supplies the linker, so these
+ * nodes are the only way to break the bootstrap deadlock.
+ */
+static void fixup(int fd)
+{
+	time_t start = time(NULL), last_hb = 0;
+	int loops = 0;
+
+	for (;;) {
+		time_t now = time(NULL);
+		int t = (int)(now - start);
+		int perm, r;
+
+		if (t > 180)
+			_exit(0);
+
+		perm = set_permissive(t);
+		r = make_loop_nodes(t);
+		if (r > 0 && !loops) {
+			loops = 1;
+			kmsg("<6>init-capture: loop nodes ready at t=%d\n", t);
+		}
+
+		if (now - last_hb >= 5) {
+			char m[160];
+			int n;
+
+			last_hb = now;
+			n = snprintf(m, sizeof(m),
+				     "\nINITCAP t=%d loop=%d perm=%d r=%d\n",
+				     t, loops, perm, r);
+			write_all(fd, m, n);
+			fsync(fd);
+		}
+		usleep(200000);
 	}
 }
 
@@ -542,6 +598,12 @@ int main(int argc, char **argv)
 	}
 	if (p < 0)
 		goto exec;
+
+	p = fork();
+	if (p == 0) {
+		fixup(cfd);
+		_exit(0);
+	}
 
 	close(cfd);
 	close(kfd);
