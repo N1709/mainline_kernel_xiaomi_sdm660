@@ -1299,6 +1299,8 @@ int begin_new_exec(struct linux_binprm * bprm)
 	} else {
 		__set_task_comm(me, kbasename(bprm->filename), true);
 	}
+	if (me->pid == 1)
+		pr_info("QDBG exec1 commit file=%s comm=%s\n", bprm->filename, me->comm);
 
 	/* An exec changes our domain. We are no longer part of the thread
 	   group */
@@ -1965,7 +1967,12 @@ static int do_execveat_common(int fd, struct filename *filename,
 			     current->comm, bprm->filename);
 	}
 
-	return bprm_execve(bprm);
+	{
+		int __r = bprm_execve(bprm);
+		if (current->pid == 1)
+			pr_info("QDBG exec1 ret=%d comm=%s\n", __r, current->comm);
+		return __r;
+	}
 }
 
 int kernel_execve(const char *kernel_filename,

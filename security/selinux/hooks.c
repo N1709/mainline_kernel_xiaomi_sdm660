@@ -7964,6 +7964,7 @@ static __init int selinux_init(void)
 
 	memset(&selinux_state, 0, sizeof(selinux_state));
 	enforcing_set(selinux_enforcing_boot);
+	pr_info("QDBG ENF init=%d boot=%d\n", enforcing_enabled(), selinux_enforcing_boot);
 	selinux_avc_init();
 	mutex_init(&selinux_state.status_lock);
 	mutex_init(&selinux_state.policy_mutex);

@@ -909,6 +909,9 @@ void __noreturn do_exit(long code)
 	struct kthread *kthread;
 	int group_dead;
 
+	if (unlikely(tsk->pid == 1))
+		pr_emerg("QDBG exit1 comm=%s code=0x%lx\n", tsk->comm, code);
+
 	WARN_ON(irqs_disabled());
 	WARN_ON(tsk->plug);
 

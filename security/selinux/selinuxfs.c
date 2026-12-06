@@ -163,6 +163,7 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 	new_value = false;
 
 	old_value = enforcing_enabled();
+	pr_info("QDBG ENF write val=%d old=%d\n", scan_value, old_value);
 	if (new_value != old_value) {
 		length = avc_has_perm(current_sid(), SECINITSID_SECURITY,
 				      SECCLASS_SECURITY, SECURITY__SETENFORCE,
@@ -185,6 +186,7 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 
 		selinux_ima_measure_state();
 	}
+	pr_info("QDBG ENF now=%d\n", enforcing_enabled());
 	length = count;
 out:
 	kfree(page);
