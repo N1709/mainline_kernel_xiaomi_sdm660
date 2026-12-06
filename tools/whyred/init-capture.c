@@ -460,6 +460,53 @@ static void dump_pstore(int cfd)
  * Heartbeats go straight to the cache log so a silent death is visible on
  * the next recovery boot.
  */
+
+/*
+ * The second-stage ueventd starts after the eMMC device has already
+ * appeared, so it never creates the /dev/block/platform/soc/... hierarchy
+ * that the vendor init waits for.  Replay the block uevents until ueventd
+ * has rebuilt it, then publish /dev/block/bootdevice ourselves as a
+ * fallback for the vendor symlink command.
+ */
+static void fix_block_links(int t)
+{
+	const char *dev = CAP_PROC "/1/root/dev/block/platform/soc/c0c4000.sdhci";
+	const char *bootdev = CAP_PROC "/1/root/dev/block/bootdevice";
+	char path[256];
+	struct stat st;
+	static int last_replay;
+	int i, fd;
+
+	if (stat(dev, &st) == 0) {
+		if (lstat(bootdev, &st) != 0) {
+			if (symlink("/dev/block/platform/soc/c0c4000.sdhci", bootdev) == 0)
+				kmsg("<6>init-capture: link bootdevice at t=%d\n", t);
+		}
+		return;
+	}
+
+	if (t - last_replay < 5)
+		return;
+	last_replay = t;
+
+	snprintf(path, sizeof(path), CAP_PROC "/1/root/sys/class/block/mmcblk0/uevent");
+	fd = open(path, O_WRONLY);
+	if (fd >= 0) {
+		write(fd, "add", 3);
+		close(fd);
+	}
+	for (i = 1; i <= 64; i++) {
+		snprintf(path, sizeof(path),
+			 CAP_PROC "/1/root/sys/class/block/mmcblk0p%d/uevent", i);
+		fd = open(path, O_WRONLY);
+		if (fd >= 0) {
+			write(fd, "add", 3);
+			close(fd);
+		}
+	}
+	kmsg("<6>init-capture: replay eMMC uevents at t=%d\n", t);
+}
+
 static void logger(int fd, int kfd, int wfd)
 {
 	char buf[8192];
@@ -475,6 +522,7 @@ static void logger(int fd, int kfd, int wfd)
 		if (now != last_fix) {
 			last_fix = now;
 			wdt = pet_watchdog(wfd);
+			fix_block_links(t);
 			if (make_loop_nodes(t) > 0)
 				loops = 1;
 		}
@@ -519,6 +567,118 @@ static void logger(int fd, int kfd, int wfd)
 	}
 }
 
+
+/*
+ * Diagnostic dump: replay interesting kernel ring-buffer records and the
+ * deferred-probe list on the console.  The screen only keeps the last few
+ * lines, so early probe errors are normally lost; this makes them visible
+ * again without any extra kernel instrumentation.
+ */
+static int diag_kw(const char *s)
+{
+	static const char * const kw[] = {
+		"mmc", "sdhci", "sdcc", "pinctrl", "tlmm", "genpd",
+		"deferred", "c0c4000", "c084000", "3100000",
+	};
+
+	for (unsigned i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
+		if (strstr(s, kw[i]))
+			return 1;
+	return 0;
+}
+
+static void diag_dev(const char *name)
+{
+	char p[192], l[256];
+	struct stat st;
+	int n;
+
+	snprintf(p, sizeof(p), CAP_SYS "/bus/platform/devices/%s", name);
+	if (stat(p, &st)) {
+		kmsg("<3>diag: %s MISSING\n", name);
+		return;
+	}
+	snprintf(p, sizeof(p), CAP_SYS "/bus/platform/devices/%s/driver", name);
+	n = readlink(p, l, sizeof(l) - 1);
+	if (n > 0) {
+		l[n] = 0;
+		kmsg("<3>diag: %s driver=%s\n", name, l);
+	} else {
+		kmsg("<3>diag: %s NO-DRIVER\n", name);
+	}
+}
+
+static void diag_dump(void)
+{
+	char buf[8192], b[2048];
+	int fd, n, cnt = 0;
+	ssize_t r;
+
+	kwfd = open(CAP_DEV "/kmsg", O_WRONLY);
+	if (kwfd < 0)
+		return;
+	kmsg("<3>==== DIAG BEGIN ====\n");
+
+	/* Oldest records first: this is the early log that scrolled away. */
+	fd = open(CAP_DEV "/kmsg", O_RDONLY | O_NONBLOCK);
+	if (fd >= 0) {
+		while ((r = read(fd, buf, sizeof(buf) - 1)) > 0 && cnt < 26) {
+			char *s = buf, *nl;
+			buf[r] = 0;
+			while ((nl = strchr(s, '\n')) && cnt < 26) {
+				char *c1, *c2, *m;
+				unsigned long long usec = 0;
+				int prio = atoi(s);
+				*nl = 0;
+				c1 = strchr(s, ',');
+				c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+				if (c2)
+					usec = strtoull(c2 + 1, NULL, 10);
+				m = strchr(s, ';');
+				m = m ? m + 1 : s;
+				if (diag_kw(m) || (prio <= 4 && usec < 1500000)) {
+					kmsg("<3>log: %s\n", m);
+					cnt++;
+				}
+				s = nl + 1;
+			}
+		}
+		close(fd);
+	}
+
+	kmsg("<3>---- state ----\n");
+	diag_dev("c0c4000.mmc");
+	diag_dev("c084000.mmc");
+	diag_dev("3100000.pinctrl");
+
+	mkdir(CAP_DEV "/debugfs", 0755);
+	if (!mount("debugfs", CAP_DEV "/debugfs", "debugfs", 0, NULL)) {
+		int off = 0;
+		fd = open(CAP_DEV "/debugfs/devices_deferred", O_RDONLY);
+		if (fd >= 0) {
+			while (off < (int)sizeof(b) - 1 &&
+			       (n = read(fd, b + off, sizeof(b) - 1 - off)) > 0)
+				off += n;
+			close(fd);
+			b[off] = 0;
+			char *s = b, *nl;
+			while ((nl = strchr(s, '\n'))) {
+				*nl = 0;
+				if (*s)
+					kmsg("<3>defer: %s\n", s);
+				s = nl + 1;
+			}
+			if (*s)
+				kmsg("<3>defer: %s\n", s);
+		}
+	}
+	kmsg("<3>---- end ----\n");
+	kmsg("<3> \n");
+	kmsg("<3> \n");
+	close(kwfd);
+	kwfd = -1;
+}
+
 static void cleanup(void)
 {
 	umount2(CAP_SYS, MNT_DETACH);
@@ -546,6 +706,15 @@ int main(int argc, char **argv)
 	pet_watchdog(wfd);
 	if (!mount("proc", CAP_PROC, "proc", 0, NULL))
 		procfd = open(CAP_PROC, O_RDONLY | O_DIRECTORY);
+
+	/* Diagnostic child: the screen is too small to keep early boot
+	 * lines, so replay them from the ring buffer once probing settled. */
+	p = fork();
+	if (p == 0) {
+		sleep(9);
+		diag_dump();
+		_exit(0);
+	}
 
 	if (wait_partition("cache", dev, sizeof(dev), 20000))
 		goto exec;
