@@ -1137,6 +1137,15 @@ void security_compute_av(u32 ssid,
 	policy = rcu_dereference(selinux_state.policy);
 	avd_init(policy, avd);
 	xperms->len = 0;
+	/*
+	 * whyred bring-up: mainline has no userspace-visible global
+	 * permissive flag.  Android libselinux caches its own enforcing
+	 * bit (default 1) and denies property_service checks even when
+	 * the kernel is permissive.  Report permissive here so userspace
+	 * AVC grants the request.
+	 */
+	if (!enforcing_enabled())
+		avd->flags |= AVD_FLAGS_PERMISSIVE;
 	if (!selinux_initialized())
 		goto allow;
 
@@ -1202,6 +1211,8 @@ void security_compute_av_user(u32 ssid,
 	rcu_read_lock();
 	policy = rcu_dereference(selinux_state.policy);
 	avd_init(policy, avd);
+	if (!enforcing_enabled())
+		avd->flags |= AVD_FLAGS_PERMISSIVE;
 	if (!selinux_initialized())
 		goto allow;
 
