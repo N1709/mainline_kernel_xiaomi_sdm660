@@ -470,7 +470,7 @@ static void dump_pstore(int cfd)
  */
 static void fix_block_links(int t)
 {
-	const char *dev = CAP_PROC "/1/root/dev/block/platform/soc/c0c4000.sdhci";
+	const char *dev = CAP_PROC "/1/root/dev/block/platform/soc@0/c0c4000.mmc";
 	const char *bootdev = CAP_PROC "/1/root/dev/block/bootdevice";
 	char path[256];
 	struct stat st;
@@ -479,7 +479,7 @@ static void fix_block_links(int t)
 
 	if (stat(dev, &st) == 0) {
 		if (lstat(bootdev, &st) != 0) {
-			if (symlink("/dev/block/platform/soc/c0c4000.sdhci", bootdev) == 0)
+			if (symlink("/dev/block/platform/soc@0/c0c4000.mmc", bootdev) == 0)
 				kmsg("<6>init-capture: link bootdevice at t=%d\n", t);
 		}
 		return;
